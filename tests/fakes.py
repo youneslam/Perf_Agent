@@ -14,6 +14,7 @@ from typing import Any
 
 from perf_agent.adapters.java import BenchmarkError, ComponentContractError, ComponentWriteError
 from perf_agent.agents.coder import CodeAnswer
+from perf_agent.client.project import ClientProjectError
 from perf_agent.config.scenario import Objective, Scenario
 from perf_agent.evaluation.evaluator import Verdict
 from perf_agent.models import (
@@ -43,8 +44,19 @@ def source(*markers: str) -> str:
 
 # ProjectAdapterPort without processes: SPEED/RESULT/BREAK_* markers drive the results.
 class FakeProject:
-    def __init__(self) -> None:
+    def __init__(self, prepare_error: BaseException | None = None) -> None:
         self.builds: list[str] = []
+        self.calls: list[tuple[str, str]] = []  # (method, version folder), in call order
+        self._prepare_error = prepare_error
+
+    def prepare(self, base_dir: Path) -> None:
+        self.calls.append(("prepare", base_dir.name))
+        if self._prepare_error is not None:
+            raise self._prepare_error
+
+    def record(self, version_dir: Path) -> TestResult:
+        self.calls.append(("record", version_dir.name))
+        return TestResult(ok=True, log="recorded")
 
     def read_component(self, version_dir: Path) -> str:
         return (version_dir / COMPONENT).read_text(encoding="utf-8")
@@ -58,10 +70,12 @@ class FakeProject:
 
     def build(self, version_dir: Path) -> BuildResult:
         self.builds.append(version_dir.name)
+        self.calls.append(("build", version_dir.name))
         ok = "BREAK_BUILD" not in self.read_component(version_dir)
         return BuildResult(ok=ok, log="" if ok else "error: ';' expected", duration_ns=1)
 
     def test(self, version_dir: Path) -> TestResult:
+        self.calls.append(("test", version_dir.name))
         ok = "BREAK_TEST" not in self.read_component(version_dir)
         return TestResult(ok=ok, log="" if ok else "expected 3 but was 4")
 
@@ -184,6 +198,30 @@ class FakeRepository:
 
     def history(self, run_id: str) -> list[Trial]:
         return []
+
+
+# ClientProjectPort in memory: `added` = the version classes added, by name.
+class FakeClient:
+    def __init__(self, source: str, add_error: BaseException | None = None) -> None:
+        self.source = source
+        self.added: dict[str, str] = {}
+        self.removed: list[str] = []
+        self._add_error = add_error
+
+    def check_unchanged(self, expected: str) -> None:
+        if self.source != expected:
+            raise ClientProjectError("differs from the version the run started from")
+
+    def add_version(self, source: str) -> str:
+        if self._add_error is not None:
+            raise self._add_error
+        name = f"ComponentV{len(self.added) + len(self.removed) + 2}"
+        self.added[name] = source
+        return name
+
+    def remove_version(self, name: str) -> None:
+        self.added.pop(name, None)
+        self.removed.append(name)
 
 
 # Value of a `// NAME=value` marker in the source.

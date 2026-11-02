@@ -55,11 +55,19 @@ class ComponentSpec(_Config):
         return self
 
 
+# Placeholders the project adapter replaces in the commands before running them:
+# {graph}/{query} = the benchmark case, {harness} = the harness's Java sources inside perf_agent,
+# {perf} = the project's harness folder, {classpath} = version classes + compiled harness.
+PLACEHOLDERS = ("{graph}", "{query}", "{harness}", "{perf}", "{classpath}")
+_PLACEHOLDER = re.compile(r"\{[A-Za-z_]+\}")
+
+
 #Specification for the project configuration, including build, test, and run commands.
 class ProjectSpec(_Config):
     build_cmd: list[str] = Field(min_length=1)
     test_cmd: list[str] = Field(min_length=1)
     run_cmd: list[str] = Field(min_length=1)
+    record_cmd: list[str] | None = Field(default=None, min_length=1)
     build_timeout_s: float = Field(default=300, gt=0)
     test_timeout_s: float = Field(default=300, gt=0)
     run_timeout_s: float = Field(default=120, gt=0)
@@ -72,6 +80,35 @@ class ProjectSpec(_Config):
         if missing:
             raise ValueError(f"must contain {' and '.join(missing)}")
         return run_cmd
+
+    # A misspelled placeholder would reach the command line as is: reject it here.
+    @field_validator("build_cmd", "test_cmd", "run_cmd", "record_cmd")
+    @classmethod
+    def _check_known_placeholders(cls, cmd: list[str] | None) -> list[str] | None:
+        unknown = sorted(
+            {p for arg in cmd or [] for p in _PLACEHOLDER.findall(arg)} - set(PLACEHOLDERS)
+        )
+        if unknown:
+            raise ValueError(
+                f"unknown placeholder {', '.join(unknown)} (known: {', '.join(PLACEHOLDERS)})"
+            )
+        return cmd
+
+    # True when a command needs the compiled harness (see perf_agent/harness).
+    @property
+    def uses_harness(self) -> bool:
+        commands = [self.build_cmd, self.test_cmd, self.run_cmd, self.record_cmd or []]
+        return any("{classpath}" in arg for cmd in commands for arg in cmd)
+
+
+# Where the harness keeps its per-project files and how the client's code is compiled.
+class HarnessSpec(_Config):
+    perf_dir: Path = Path(".perf")  # adapters/, cases, data/, classes/; relative to the workspace
+    output_dir: str = "out"  # folder of the compiled client classes inside a version folder
+    # Source folders of the client project, compiled to check a new version class still builds.
+    source_dirs: list[str] = Field(default_factory=lambda: ["src"], min_length=1)
+    java_release: str = "17"
+    compile_timeout_s: float = Field(default=120, gt=0)
 
 #Holds the list of graphs and queries to benchmark. The graphs and queries must be non-empty lists of strings.
 class BenchmarkSpec(_Config):
@@ -125,10 +162,12 @@ class StorageConfig(_Config):
             raise ValueError("neo4j_uri is required when kind is 'neo4j'")
         return self
 
-#
 class Scenario(_Config):
     name: str
     workspace: Path
+    # The client's real project: each accepted version is added to it as a new class
+    # (e.g. GraphV4 extends Graph). None = results stay in the version folders only.
+    client_project: Path | None = None
     base_version: str
     version_prefix: str = "graph"
     component: ComponentSpec
@@ -138,14 +177,15 @@ class Scenario(_Config):
     limits: Limits = Field(default_factory=Limits)
     llm: LLMConfig
     storage: StorageConfig = Field(default_factory=StorageConfig)
+    harness: HarnessSpec = Field(default_factory=HarnessSpec)
 
-    @field_validator("workspace")
+    @field_validator("workspace", "client_project")
     @classmethod
-    def _resolve_workspace(cls, workspace: Path, info: ValidationInfo) -> Path:
+    def _resolve_workspace(cls, path: Path | None, info: ValidationInfo) -> Path | None:
         base_dir = info.context.get("base_dir") if info.context else None
-        if base_dir is not None and not workspace.is_absolute():
-            return (Path(base_dir) / workspace).resolve()
-        return workspace
+        if path is not None and base_dir is not None and not path.is_absolute():
+            return (Path(base_dir) / path).resolve()
+        return path
 
     @model_validator(mode="after")
     def _check_base_version(self) -> Self:
@@ -161,6 +201,12 @@ class Scenario(_Config):
     def base_dir(self) -> Path:
         """Folder of the version the run starts from, e.g. `<workspace>/graph_V1`."""
         return self.workspace / self.base_version
+
+    @property
+    def perf_dir(self) -> Path:
+        """The project's harness folder, e.g. `<workspace>/.perf`."""
+        perf_dir = self.harness.perf_dir
+        return perf_dir if perf_dir.is_absolute() else self.workspace / perf_dir
 
     def combos(self) -> list[Combo]:
         """Every graph x query pair, graphs first, in the order written in the file."""

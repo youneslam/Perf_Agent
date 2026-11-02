@@ -48,7 +48,13 @@ def prepare(deps: Deps, state: LoopState) -> LoopState:
     if removed:
         logger.warning("removed %d leftover trial folder(s)", len(removed))
     base = deps.scenario.base_version
-    deps.versions.check_base(base)
+    base_dir = deps.versions.check_base(base)
+    if deps.client is not None:
+        # Accepted versions are written into the client's project: it must match the copy.
+        try:
+            deps.client.check_unchanged(deps.project.read_component(base_dir))
+        except Exception as exc:
+            raise BaselineError(f"{base} is not a copy of the client's project:\n{exc}") from exc
     deps.repo.start_run(state["run_id"], deps.scenario)
     return {"base_version": base, "trials": [], "trial_index": 0, "stop_reason": None}
 
@@ -60,6 +66,10 @@ def baseline(deps: Deps, state: LoopState) -> LoopState:
     build = deps.project.build(base_dir)
     if not build.ok:
         raise BaselineError(f"{name} does not build:\n{tail_lines(build.log, ERROR_LOG_LINES)}")
+    try:
+        deps.project.prepare(base_dir)
+    except Exception as exc:  # fatal: stops the run before any LLM call
+        raise BaselineError(f"the measuring harness is not ready for {name}:\n{exc}") from exc
     test = deps.project.test(base_dir)
     if not test.ok:
         raise BaselineError(f"{name} fails its tests:\n{tail_lines(test.log, ERROR_LOG_LINES)}")
@@ -201,7 +211,8 @@ def evaluate_trial(deps: Deps, state: LoopState) -> LoopState:
     return {"verdict": dump(verdict), "trial_status": status.value}
 
 
-# Accepted: the trial folder becomes the next version and the new base. Otherwise: delete it.
+# Accepted: the trial folder becomes the next version and the new base, and its component is
+# added to the client's project as a new class, as one transaction. Otherwise: delete the folder.
 def promote(deps: Deps, state: LoopState) -> LoopState:
     trial_dir = Path(_need(state, "trial_dir"))
     if state.get("trial_status") != TrialStatus.ACCEPTED.value:
@@ -210,15 +221,25 @@ def promote(deps: Deps, state: LoopState) -> LoopState:
     verdict = require(state, "verdict", Verdict)
     idea = require(state, "idea", Idea)
     base = state["base_version"]
+    client_class: str | None = None
     try:
+        if deps.client is not None:
+            client_class = deps.client.add_version(_need(state, "source_after"))
         name = deps.versions.promote(trial_dir, base, verdict.gain_pct, idea.title)
         deps.repo.save_version(state["run_id"], name, base, verdict.gain_pct)
     except Exception as exc:  # noqa: BLE001 - recorded as an ERROR trial
+        if client_class is not None:
+            _remove_client_class_quietly(deps, client_class)
         _discard_quietly(deps, trial_dir)
         return {"trial_status": TrialStatus.ERROR.value, "trial_error": f"promotion failed: {exc}"}
     new_baseline = require(state, "bench", BenchmarkResult).model_copy(update={"version": name})
     logger.info("promoted %s (%+.1f %%)", name, verdict.gain_pct)
-    return {"base_version": name, "baseline": dump(new_baseline), "promoted_to": name}
+    return {
+        "base_version": name,
+        "baseline": dump(new_baseline),
+        "promoted_to": name,
+        "client_class": client_class,
+    }
 
 
 # A trial that failed to build/test or hit an error: delete its folder and set its status.
@@ -305,6 +326,7 @@ def _finished_trial(state: LoopState, critique: Critique | None, verdict: Verdic
         build_attempts=state.get("build_attempts", 0),
         gain_pct=verdict.gain_pct if verdict else None,
         promoted_to=state.get("promoted_to"),
+        client_class=state.get("client_class"),
         critique=critique,
         error=state.get("trial_error"),
         started_at=datetime.fromisoformat(state["trial_started_at"]),
@@ -327,6 +349,16 @@ def _discard_quietly(deps: Deps, trial_dir: Path | None) -> None:
         deps.versions.discard(trial_dir)
     except Exception as exc:  # noqa: BLE001 - cleanup must not crash the loop
         logger.error("could not delete trial folder %s: %s", trial_dir, exc)
+
+
+# Undo the class added to the client's project; a failure here is logged loudly, never hidden.
+def _remove_client_class_quietly(deps: Deps, name: str) -> None:
+    if deps.client is None:
+        return
+    try:
+        deps.client.remove_version(name)
+    except Exception as exc:  # noqa: BLE001 - must not hide the promotion error
+        logger.error("could not remove %s after a failed promotion: %s", name, exc)
 
 
 # The current time as an ISO string for the state.

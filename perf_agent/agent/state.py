@@ -37,6 +37,7 @@ class LoopState(TypedDict, total=False):
     trial_status: str | None
     trial_error: str | None
     promoted_to: str | None
+    client_class: str | None  # class added to the client's project for this trial
     trial_started_at: str
     # end
     stop_reason: str | None
@@ -57,6 +58,7 @@ def new_trial_fields() -> LoopState:
         "trial_status": None,
         "trial_error": None,
         "promoted_to": None,
+        "client_class": None,
     }
 
 

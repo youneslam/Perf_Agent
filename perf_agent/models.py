@@ -91,6 +91,7 @@ class Trial(_Model):
     build_attempts: int
     gain_pct: float | None
     promoted_to: str | None
+    client_class: str | None = None  # class added to the client's project, e.g. "GraphV4"
     critique: Critique | None
     error: str | None
     started_at: datetime

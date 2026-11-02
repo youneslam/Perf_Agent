@@ -1,4 +1,4 @@
-"""Planner: proposes ONE optimization idea for the next trial (spec 07.1)."""
+"""Planner: proposes ONE optimization idea for the next trial."""
 
 from __future__ import annotations
 

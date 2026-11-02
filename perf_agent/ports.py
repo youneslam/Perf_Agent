@@ -70,8 +70,33 @@ class ProjectAdapterPort(Protocol):
         """Run `test_cmd` in `version_dir`."""
         ...
 
+    def prepare(self, base_dir: Path) -> None:
+        """Get the measuring harness ready once the base version is built (may do nothing)."""
+        ...
+
+    def record(self, version_dir: Path) -> TestResult:
+        """Run `record_cmd`: save the reference results of the original version."""
+        ...
+
     def benchmark(self, version_dir: Path, combos: list[Combo]) -> BenchmarkResult:
         """Run `run_cmd` once per combo and measure its time and output hash."""
+        ...
+
+
+class ClientProjectPort(Protocol):
+    """The client's real project: accepted versions are added to it as new classes."""
+
+    def check_unchanged(self, expected: str) -> None:
+        """Raise unless the real component holds `expected` (the copy must be up to date)."""
+        ...
+
+    def add_version(self, source: str) -> str:
+        """Add `source` as the next version class (e.g. `GraphV4 extends Graph`); return its
+        name. Raises if the file cannot be written or the project no longer compiles."""
+        ...
+
+    def remove_version(self, name: str) -> None:
+        """Delete a version class added by `add_version` (undo)."""
         ...
 
 

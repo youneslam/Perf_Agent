@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import sys
@@ -287,3 +288,59 @@ def test_output_hash_normalization() -> None:
     assert output_hash("result small q1 ok  \r\nline 2\r\n") == reference
     assert output_hash("result small q1 ok\n#TIME_NS 123\nline 2\n#TIMER x\n") == reference
     assert output_hash("result small q1 ok\nline 3\n") != reference
+
+
+# --- placeholders, harness and record ---------------------------------------------------------
+
+
+def test_expand_replaces_every_placeholder(
+    make_adapter: Callable[..., JavaAdapter], workspace: Path, trial: Path
+) -> None:
+    from perf_agent.harness.setup import java_sources
+    from perf_agent.models import Combo
+
+    adapter = make_adapter()
+    cmd = ["{harness}/Build.java", "{perf}/cases.txt", "{classpath}", "{graph}:{query}"]
+
+    expanded = adapter.expand(cmd, trial, Combo(graph="large", query="A"))
+
+    perf = workspace / ".perf"
+    classes = [trial / "out", perf / "classes" / "harness", perf / "classes" / "adapters"]
+    assert expanded == [
+        f"{java_sources()}/Build.java",
+        f"{perf}/cases.txt",
+        os.pathsep.join(str(c) for c in classes),
+        "large:A",
+    ]
+
+
+def test_build_and_test_commands_are_expanded(
+    make_adapter: Callable[..., JavaAdapter], workspace: Path, trial: Path
+) -> None:
+    echo = [PY, "-c", "import sys; print(sys.argv[1])"]
+    adapter = make_adapter(build_cmd=[*echo, "{perf}"], test_cmd=[*echo, "{classpath}"])
+
+    assert str(workspace / ".perf") in adapter.build(trial).log
+    assert str(trial / "out") in adapter.test(trial).log
+
+
+def test_prepare_does_nothing_without_classpath_placeholder(
+    adapter: JavaAdapter, workspace: Path
+) -> None:
+    adapter.prepare(workspace / "graph_V1")  # no adapters folder: would raise if it compiled
+
+    assert not (workspace / ".perf").exists()
+
+
+def test_record_runs_record_cmd(make_adapter: Callable[..., JavaAdapter], trial: Path) -> None:
+    adapter = make_adapter(record_cmd=[PY, "-c", "print('20/20 cases recorded')"])
+
+    result = adapter.record(trial)
+
+    assert result.ok is True
+    assert "20/20 cases recorded" in result.log
+
+
+def test_record_without_record_cmd_raises(adapter: JavaAdapter, trial: Path) -> None:
+    with pytest.raises(ValueError, match="record_cmd"):
+        adapter.record(trial)

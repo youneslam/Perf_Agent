@@ -11,6 +11,7 @@ from perf_agent.config.scenario import Objective, Scenario
 from perf_agent.evaluation.evaluator import Verdict
 from perf_agent.models import BenchmarkResult, Critique, Idea, Trial
 from perf_agent.ports import (
+    ClientProjectPort,
     ModelRegistryPort,
     ProjectAdapterPort,
     RunRepositoryPort,
@@ -42,6 +43,7 @@ class CriticPort(Protocol):
 
 
 # The scenario plus every collaborator; `cancel` is set by Ctrl-C to stop after the trial.
+# `client` is the real project accepted versions are written into (None = copies only).
 @dataclass
 class Deps:
     scenario: Scenario
@@ -52,4 +54,5 @@ class Deps:
     coder: CoderPort
     critic: CriticPort
     repo: RunRepositoryPort
+    client: ClientProjectPort | None = None
     cancel: threading.Event = field(default_factory=threading.Event)

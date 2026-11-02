@@ -1,4 +1,4 @@
-"""Load the agents' Markdown prompts and build their chat templates (spec 07)."""
+"""Load the agents' Markdown prompts and build their chat templates."""
 
 from __future__ import annotations
 

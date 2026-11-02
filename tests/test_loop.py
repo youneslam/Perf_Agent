@@ -21,6 +21,7 @@ from perf_agent.agent.nodes import BaselineError
 from perf_agent.agents.coder import CodeAnswer, Coder
 from perf_agent.agents.critic import Critic
 from perf_agent.agents.planner import Planner
+from perf_agent.client.project import ClientProject
 from perf_agent.config.scenario import Scenario
 from perf_agent.llm.fake import ScriptedChatModel
 from perf_agent.llm.models import ModelRegistry
@@ -37,6 +38,7 @@ from perf_agent.versions.manager import VersionManager
 from tests.conftest import STUB_PROJECT, ScenarioData
 from tests.fakes import (
     COMPONENT,
+    FakeClient,
     FakeCoder,
     FakeCritic,
     FakePlanner,
@@ -77,19 +79,22 @@ class Loop:
         self.critic = FakeCritic()
         self.coder = FakeCoder([])
         self.project = FakeProject()
+        self.client: FakeClient | None = None
+        self.versions_class: type[VersionManager] = VersionManager
 
     def deps(self, coder_script: list[str | BaseException], **overrides: dict[str, Any]) -> Deps:
         self.coder = FakeCoder(coder_script)
         scenario = _scenario(self.scenario_data, self.workspace, **overrides)
         return Deps(
             scenario=scenario,
-            versions=VersionManager(self.workspace, scenario.version_prefix),
+            versions=self.versions_class(self.workspace, scenario.version_prefix),
             project=self.project,
             registry=self.registry,
             planner=self.planner,
             coder=self.coder,
             critic=self.critic,
             repo=self.repo,
+            client=self.client,
         )
 
     def run(
@@ -348,11 +353,108 @@ def test_leftover_trial_from_a_crash_is_cleaned_at_start(loop: Loop, workspace: 
     assert "graph_V7_trial" not in loop.folders()
 
 
+def test_baseline_prepares_the_harness_between_build_and_test(loop: Loop) -> None:
+    loop.run([], limits={"max_trials": 1})
+
+    assert loop.project.calls[:3] == [
+        ("build", "graph_V1"),
+        ("prepare", "graph_V1"),
+        ("test", "graph_V1"),
+    ]
+
+
+def test_harness_that_cannot_compile_stops_the_run_before_any_llm_call(loop: Loop) -> None:
+    loop.project = FakeProject(prepare_error=RuntimeError("cannot compile the adapters"))
+
+    with pytest.raises(BaselineError, match="harness is not ready for graph_V1"):
+        loop.run([])
+    assert loop.planner.calls == 0
+
+
 def test_broken_base_version_is_fatal(loop: Loop, workspace: Path) -> None:
     (workspace / "graph_V1" / COMPONENT).write_text(source("BREAK_BUILD"), encoding="utf-8")
 
     with pytest.raises(BaselineError, match="graph_V1 does not build"):
         loop.run([])
+
+
+# --- writing accepted versions into the client's project ------------------------------------
+
+
+ORIGINAL = source("SPEED=1", "RESULT=ok")
+FASTER = source("SPEED=2", "RESULT=ok")
+
+
+def test_accepted_version_is_added_to_the_client_project(loop: Loop) -> None:
+    loop.client = FakeClient(ORIGINAL)
+
+    summary = loop.run([FASTER], limits={"max_trials": 1})
+
+    assert summary.trials[0].status == TrialStatus.ACCEPTED
+    assert summary.trials[0].client_class == "ComponentV2"
+    assert loop.client.added == {"ComponentV2": FASTER}
+    assert loop.client.source == ORIGINAL  # the component itself is never modified
+
+
+def test_each_accepted_version_adds_one_more_class(loop: Loop) -> None:
+    loop.client = FakeClient(ORIGINAL)
+    fastest = source("SPEED=4", "RESULT=ok")
+
+    summary = loop.run(
+        [FASTER, fastest], limits={"max_trials": 2}, objective={"target_gain_pct": 1000}
+    )
+
+    assert loop.client.added == {"ComponentV2": FASTER, "ComponentV3": fastest}
+    assert [t.client_class for t in summary.trials] == ["ComponentV2", "ComponentV3"]
+
+
+def test_rejected_or_failed_trials_never_touch_the_client_project(loop: Loop) -> None:
+    loop.client = FakeClient(ORIGINAL)
+    not_faster = source("SPEED=1", "RESULT=ok", "comment")
+    wrong = source("SPEED=2", "RESULT=other")
+
+    summary = loop.run([not_faster, wrong], limits={"max_trials": 2, "max_no_progress": 5})
+
+    assert loop.client.added == {}
+    assert [t.client_class for t in summary.trials] == [None, None]
+
+
+def test_class_that_cannot_be_added_makes_an_error_trial_without_promotion(loop: Loop) -> None:
+    from perf_agent.client.project import ClientProjectError
+
+    loop.client = FakeClient(ORIGINAL, add_error=ClientProjectError("does not compile"))
+
+    summary = loop.run([FASTER], limits={"max_trials": 1})
+
+    assert summary.trials[0].status == TrialStatus.ERROR
+    assert "does not compile" in (summary.trials[0].error or "")
+    assert summary.final_version == "graph_V1"
+    assert "graph_V2" not in loop.folders()
+    assert "graph_V2_trial" not in loop.folders()
+
+
+def test_failed_promotion_removes_the_added_class(loop: Loop) -> None:
+    class FailingPromotion(VersionManager):
+        def promote(self, trial_dir: Path, parent: str, gain_pct: float, idea_title: str) -> str:
+            raise OSError("disk full")
+
+    loop.client = FakeClient(ORIGINAL)
+    loop.versions_class = FailingPromotion
+
+    summary = loop.run([FASTER], limits={"max_trials": 1})
+
+    assert summary.trials[0].status == TrialStatus.ERROR
+    assert summary.trials[0].client_class is None
+    assert loop.client.removed == ["ComponentV2"]
+    assert loop.client.added == {}
+
+
+def test_run_does_not_start_when_the_copy_differs_from_the_client(loop: Loop) -> None:
+    loop.client = FakeClient("a newer version in the client project")
+
+    with pytest.raises(BaselineError, match="graph_V1 is not a copy of the client's project"):
+        loop.run([FASTER])
+    assert loop.planner.calls == 0
 
 
 # --- resume -----------------------------------------------------------------------------------
@@ -435,3 +537,53 @@ def test_end_to_end_on_the_stub_project(scenario_data: ScenarioData, tmp_path: P
     assert summary.trials[0].critique == Critique(
         explanation="2x faster", next_direction="stop here"
     )
+
+
+def test_end_to_end_adds_the_accepted_version_to_the_client_project(
+    scenario_data: ScenarioData, tmp_path: Path
+) -> None:
+    shutil.copytree(STUB_PROJECT, tmp_path / "project")
+    shutil.copytree(STUB_PROJECT / "graph_V1", tmp_path / "client")  # the user's real project
+    workspace = tmp_path / "project"
+    py = sys.executable
+    scenario = _scenario(
+        scenario_data,
+        workspace,
+        project={
+            "build_cmd": [py, "build.py"],
+            "test_cmd": [py, "test.py"],
+            "run_cmd": [py, "run.py", "{graph}", "{query}"],
+        },
+    )
+    real_file = tmp_path / "client" / scenario.component.source_file
+    original = real_file.read_text(encoding="utf-8")
+    faster = original.replace("SPEED=1", "SPEED=2")
+    model = ScriptedChatModel(
+        script=[
+            Idea(title="Double the speed", rationale="test", risk="low"),
+            CodeAnswer(java_source=faster, summary="faster"),
+            Critique(explanation="2x faster", next_direction="stop here"),
+        ]
+    )
+    registry = ModelRegistry(scenario.llm, 5.0, factory=lambda _spec: model, retry_wait=False)
+    deps = Deps(
+        scenario=scenario,
+        versions=VersionManager(workspace, scenario.version_prefix),
+        project=JavaAdapter(scenario),
+        registry=registry,
+        planner=Planner(registry),
+        coder=Coder(registry),
+        critic=Critic(registry),
+        repo=FakeRepository(),
+        client=ClientProject(tmp_path / "client", scenario.component.source_file),
+    )
+
+    state = build_graph(deps).invoke({"run_id": "e2e"}, run_config("e2e", 5, 2))
+
+    summary = RunSummary.model_validate(state["summary"])
+    assert summary.final_version == "graph_V2"
+    assert summary.trials[0].client_class == "ComponentV2"
+    assert real_file.read_text(encoding="utf-8") == original  # the component is never modified
+    added = real_file.with_name("ComponentV2.java").read_text(encoding="utf-8")
+    assert "public class ComponentV2 extends Component {" in added
+    assert "SPEED=2" in added

@@ -230,3 +230,51 @@ def test_top_level_must_be_a_mapping(tmp_path: Path, content: str) -> None:
 
     with pytest.raises(ScenarioError, match="must be a YAML mapping"):
         load_scenario(path)
+
+
+# --- harness section and placeholders ---------------------------------------------------------
+
+
+def test_client_project_resolves_against_the_yaml_folder(
+    scenario_data: ScenarioData, write_scenario: WriteScenario, tmp_path: Path
+) -> None:
+    scenario_data["client_project"] = "../my-app"
+
+    scenario = load_scenario(write_scenario(scenario_data))
+
+    assert scenario.client_project == (tmp_path / ".." / "my-app").resolve()
+    assert load_scenario(STUB_SCENARIO).client_project is None
+
+
+def test_harness_defaults_and_perf_dir_under_the_workspace() -> None:
+    scenario = load_scenario(STUB_SCENARIO)
+
+    assert scenario.harness.output_dir == "out"
+    assert scenario.harness.java_release == "17"
+    assert scenario.perf_dir == STUB_PROJECT / ".perf"
+    assert scenario.project.record_cmd is None
+    assert scenario.project.uses_harness is False
+
+
+def test_harness_placeholders_are_accepted(
+    scenario_data: ScenarioData, write_scenario: WriteScenario
+) -> None:
+    scenario_data["project"].update(
+        build_cmd=["java", "{harness}/Build.java", "src"],
+        test_cmd=["java", "-cp", "{classpath}", "perf.BenchCheck", "verify", "B", "{perf}/c.txt"],
+        record_cmd=["java", "-cp", "{classpath}", "perf.BenchCheck", "record"],
+    )
+
+    scenario = load_scenario(write_scenario(scenario_data))
+
+    assert scenario.project.uses_harness is True
+
+
+@pytest.mark.parametrize("command", ["build_cmd", "test_cmd", "run_cmd", "record_cmd"])
+def test_unknown_placeholder_is_rejected(
+    scenario_data: ScenarioData, write_scenario: WriteScenario, command: str
+) -> None:
+    scenario_data["project"][command] = ["java", "{perff}", "{graph}", "{query}"]
+
+    with pytest.raises(ScenarioError, match=r"unknown placeholder \{perff\}"):
+        load_scenario(write_scenario(scenario_data))

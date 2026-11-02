@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 from pathlib import Path
 
 from perf_agent.config.scenario import Scenario
+from perf_agent.harness.setup import class_dirs, compile_harness, java_sources
 from perf_agent.infra.process import ProcessResult, run
 from perf_agent.models import BenchmarkResult, BuildResult, Combo, Measurement, TestResult
 
@@ -52,6 +54,8 @@ class JavaAdapter:
     def __init__(self, scenario: Scenario) -> None:
         self._component = scenario.component
         self._project = scenario.project
+        self._harness = scenario.harness
+        self._perf_dir = scenario.perf_dir
         package, _, simple_name = scenario.component.class_name.rpartition(".")
         self._package = package
         self._class_name = simple_name
@@ -77,22 +81,62 @@ class JavaAdapter:
 
     # Run build_cmd in the folder; the log is sent back to the Coder if it fails.
     def build(self, version_dir: Path) -> BuildResult:
-        result = run(self._project.build_cmd, version_dir, self._project.build_timeout_s)
+        cmd = self.expand(self._project.build_cmd, version_dir)
+        result = run(cmd, version_dir, self._project.build_timeout_s)
         return BuildResult(ok=result.ok, log=_log(result), duration_ns=result.duration_ns)
 
     # Run test_cmd in the folder; failing tests reject the trial.
     def test(self, version_dir: Path) -> TestResult:
-        result = run(self._project.test_cmd, version_dir, self._project.test_timeout_s)
+        cmd = self.expand(self._project.test_cmd, version_dir)
+        result = run(cmd, version_dir, self._project.test_timeout_s)
         return TestResult(ok=result.ok, log=_log(result))
+
+    # Run record_cmd in the folder: saves the reference answers of the original version.
+    def record(self, version_dir: Path) -> TestResult:
+        if self._project.record_cmd is None:
+            raise ValueError("the scenario has no project.record_cmd")
+        cmd = self.expand(self._project.record_cmd, version_dir)
+        result = run(cmd, version_dir, self._project.test_timeout_s)
+        return TestResult(ok=result.ok, log=_log(result))
+
+    # Compile the harness and the project's adapters, once, against the base version's classes.
+    def prepare(self, base_dir: Path) -> None:
+        """Compile `<perf dir>/classes/`; does nothing when no command uses `{classpath}`."""
+        if not self._project.uses_harness:
+            return
+        compile_harness(
+            self._perf_dir,
+            base_dir / self._harness.output_dir,
+            self._harness.java_release,
+            self._harness.compile_timeout_s,
+        )
 
     # Run run_cmd once for one graph/query pair.
     def run_once(self, version_dir: Path, combo: Combo) -> ProcessResult:
         """Run `run_cmd` once for `combo`; the full output is kept so it can be hashed."""
-        cmd = [
-            arg.replace("{graph}", combo.graph).replace("{query}", combo.query)
-            for arg in self._project.run_cmd
-        ]
+        cmd = self.expand(self._project.run_cmd, version_dir, combo)
         return run(cmd, version_dir, self._project.run_timeout_s, max_output_chars=None)
+
+    # Replace the placeholders of a scenario command for one version folder (and one case).
+    def expand(self, cmd: list[str], version_dir: Path, combo: Combo | None = None) -> list[str]:
+        values = {
+            "{harness}": str(java_sources()),
+            "{perf}": str(self._perf_dir),
+            "{classpath}": self.classpath(version_dir),
+        }
+        if combo is not None:
+            values |= {"{graph}": combo.graph, "{query}": combo.query}
+        expanded = []
+        for arg in cmd:
+            for placeholder, value in values.items():
+                arg = arg.replace(placeholder, value)
+            expanded.append(arg)
+        return expanded
+
+    # The version's compiled classes followed by the compiled harness and adapters.
+    def classpath(self, version_dir: Path) -> str:
+        entries = [version_dir / self._harness.output_dir, *class_dirs(self._perf_dir).entries()]
+        return os.pathsep.join(str(entry) for entry in entries)
 
     # Run every combo once and collect its time and output fingerprint.
     def benchmark(self, version_dir: Path, combos: list[Combo]) -> BenchmarkResult:

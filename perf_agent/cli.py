@@ -27,7 +27,9 @@ from perf_agent.agent.state import LoopState
 from perf_agent.agents.coder import Coder
 from perf_agent.agents.critic import Critic
 from perf_agent.agents.planner import Planner
+from perf_agent.client.project import ClientProject
 from perf_agent.config.scenario import Scenario, ScenarioError, load_scenario
+from perf_agent.harness.setup import HarnessError, java_sources
 from perf_agent.llm.dry_run import DryRunChatModel
 from perf_agent.llm.models import ModelRegistry, default_factory
 from perf_agent.models import RunSummary
@@ -78,7 +80,7 @@ def validate(
         typer.echo(str(exc), err=True)
         raise typer.Exit(EXIT_INVALID_SCENARIO) from exc
 
-    problem = _check_base_version(scenario)
+    problem = _check_base_version(scenario) or _check_harness(scenario)
     if problem:
         typer.echo(f"invalid scenario {scenario_path}:\n  - {problem}", err=True)
         raise typer.Exit(EXIT_INVALID_SCENARIO)
@@ -92,6 +94,41 @@ def validate(
         f"  objective : +{objective.target_gain_pct:g} % total, "
         f"accept a trial at +{objective.accept_threshold_pct:g} %"
     )
+    if scenario.project.uses_harness:
+        typer.echo(f"  harness   : {scenario.perf_dir}")
+    client = _client_project(scenario)
+    if client is not None:
+        typer.echo(f"  adds to   : {client.path.parent}  (next class: {client.next_version_name()})")
+
+
+# `perf-agent record SCENARIO`: save the reference results of the base version, once.
+@app.command()
+def record(
+    scenario_path: Annotated[
+        Path, typer.Argument(metavar="SCENARIO", help="Path to the scenario YAML file.")
+    ],
+) -> None:
+    """Build the base version, compile the harness and save its results as the reference."""
+    scenario = _load_runnable_scenario(scenario_path, None)
+    if scenario.project.record_cmd is None:
+        typer.echo(f"invalid scenario {scenario_path}:\n  - project.record_cmd is not set", err=True)
+        raise typer.Exit(EXIT_INVALID_SCENARIO)
+    adapter = JavaAdapter(scenario)
+    base_dir = scenario.base_dir
+
+    build = adapter.build(base_dir)
+    if not build.ok:
+        typer.echo(f"{scenario.base_version} does not build:\n{build.log}", err=True)
+        raise typer.Exit(EXIT_RUN_FAILED)
+    try:
+        adapter.prepare(base_dir)
+    except HarnessError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(EXIT_RUN_FAILED) from exc
+    result = adapter.record(base_dir)
+    typer.echo(result.log)
+    if not result.ok:
+        raise typer.Exit(EXIT_RUN_FAILED)
 
 
 # `perf-agent versions WORKSPACE`: list the version folders and leftover trials.
@@ -190,7 +227,7 @@ def _load_runnable_scenario(path: Path, max_trials: int | None) -> Scenario:
     except ScenarioError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(EXIT_INVALID_SCENARIO) from exc
-    problem = _check_base_version(scenario)
+    problem = _check_base_version(scenario) or _check_harness(scenario)
     if scenario.storage.kind == "neo4j":
         problem = "storage.kind 'neo4j' is not available yet (milestone M9); use 'memory'"
     if problem:
@@ -215,6 +252,31 @@ def _build_deps(scenario: Scenario, dry_run: bool) -> Deps:
         coder=Coder(registry),
         critic=Critic(registry),
         repo=NoopRunRepository(),
+        client=_client_project(scenario),
+    )
+
+
+# The client's real project accepted versions are added to, if the scenario names one. Its
+# compile check writes the classes into the harness folder, never into the client project.
+def _client_project(scenario: Scenario) -> ClientProject | None:
+    if scenario.client_project is None:
+        return None
+    harness = scenario.harness
+    roots = [str(scenario.client_project / d) for d in harness.source_dirs]
+    compile_cmd = [
+        "java",
+        str(java_sources() / "Build.java"),
+        "--release",
+        harness.java_release,
+        "--out",
+        str(scenario.perf_dir / "client-check"),
+        *roots,
+    ]
+    return ClientProject(
+        scenario.client_project,
+        scenario.component.source_file,
+        compile_cmd,
+        harness.compile_timeout_s,
     )
 
 
@@ -248,6 +310,7 @@ class _Progress:
     def __init__(self, scenario: Scenario) -> None:
         self._attempts = scenario.limits.max_build_fixes + 1
         self._trial = 0
+        self._client = scenario.client_project
 
     # Print the line for one node update, if it has something to say.
     def show(self, node: str, update: dict[str, Any]) -> None:
@@ -274,7 +337,11 @@ class _Progress:
         if node == "evaluate":
             return f"{prefix} {update.get('verdict', {}).get('reason', '')}"
         if node == "promote" and update.get("promoted_to"):
-            return f"{prefix} promoted to {update['promoted_to']}"
+            added = update.get("client_class")
+            to_client = f", added {added} to {self._client}" if added else ""
+            return f"{prefix} promoted to {update['promoted_to']}{to_client}"
+        if node == "promote" and update.get("trial_error"):
+            return f"{prefix} {update['trial_error']}"
         if node == "discard_failed":
             error = (update.get("trial_error") or "").splitlines()
             return f"{prefix} {update.get('trial_status')}: {error[0] if error else ''}"
@@ -293,12 +360,17 @@ def _write_run_json(scenario: Scenario, summary: RunSummary) -> Path:
 # Print the run's result: one row per trial, then the totals.
 def _print_summary(summary: RunSummary, report: Path) -> None:
     table = Table(title=f"Run {summary.run_id}")
-    for column in ("#", "idea", "status", "gain", "version"):
+    for column in ("#", "idea", "status", "gain", "version", "class added"):
         table.add_column(column)
     for trial in summary.trials:
         gain = "" if trial.gain_pct is None else f"{trial.gain_pct:+.1f} %"
         table.add_row(
-            str(trial.index), trial.idea.title, trial.status.value, gain, trial.promoted_to or ""
+            str(trial.index),
+            trial.idea.title,
+            trial.status.value,
+            gain,
+            trial.promoted_to or "",
+            trial.client_class or "",
         )
     console = Console()
     console.print(table)
@@ -329,4 +401,19 @@ def _check_base_version(scenario: Scenario) -> str | None:
     source = scenario.base_dir / scenario.component.source_file
     if not source.is_file():
         return f"component.source_file: file not found: {source}"
+    if scenario.client_project is not None:
+        real = scenario.client_project / scenario.component.source_file
+        if not real.is_file():
+            return f"client_project: component not found in the real project: {real}"
+    return None
+
+
+# Check that the harness folder has adapters when the commands use the harness.
+def _check_harness(scenario: Scenario) -> str | None:
+    """Return a message if a command uses `{classpath}` but the project has no adapter."""
+    if not scenario.project.uses_harness:
+        return None
+    adapters = scenario.perf_dir / "adapters"
+    if not adapters.is_dir() or not any(adapters.rglob("*.java")):
+        return f"harness.perf_dir: no adapter (*.java) in {adapters}"
     return None
