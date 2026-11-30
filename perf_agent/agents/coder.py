@@ -29,11 +29,11 @@ class CodeAnswer(BaseModel):
 
 # Asks the LLM to rewrite the class for an idea, or to fix its previous attempt.
 class Coder:
-    def __init__(self, registry: ModelRegistryPort) -> None:
+    def __init__(self, registry: ModelRegistryPort, directive: str = "") -> None:
         self._registry = registry
         structured = registry.structured(CodeAnswer)
-        self._implement = chat_prompt("coder_system", "coder_implement") | structured
-        self._fix = chat_prompt("coder_system", "coder_fix") | structured
+        self._implement = chat_prompt("coder_system", "coder_implement", directive) | structured
+        self._fix = chat_prompt("coder_system", "coder_fix", directive) | structured
 
     # First version of the class implementing `idea`.
     def implement(self, component_source: str, idea: Idea, class_name: str) -> CodeAnswer:

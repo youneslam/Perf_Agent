@@ -14,10 +14,14 @@ def load_prompt(name: str) -> str:
 
 
 # A fixed system message (role and rules) followed by a task template with {placeholders}.
-def chat_prompt(system: str, task: str) -> ChatPromptTemplate:
+# A non-empty `directive` (the user's own instructions) is placed above the system prompt.
+def chat_prompt(system: str, task: str, directive: str = "") -> ChatPromptTemplate:
+    system_text = load_prompt(system)
+    if directive.strip():
+        system_text = f"{directive.strip()}\n\n{system_text}"
     # The system text is passed as a message, not a template, so it is never formatted.
     return ChatPromptTemplate.from_messages(
-        [SystemMessage(content=load_prompt(system)), ("human", load_prompt(task))]
+        [SystemMessage(content=system_text), ("human", load_prompt(task))]
     )
 
 

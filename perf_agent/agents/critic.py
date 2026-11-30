@@ -18,9 +18,11 @@ MAX_DIFF_LINES = 400
 
 # Asks the LLM why a trial worked or failed, and what to try next.
 class Critic:
-    def __init__(self, registry: ModelRegistryPort) -> None:
+    def __init__(self, registry: ModelRegistryPort, directive: str = "") -> None:
         self._registry = registry
-        self._chain = chat_prompt("critic_system", "critic_task") | registry.structured(Critique)
+        self._chain = chat_prompt("critic_system", "critic_task", directive) | registry.structured(
+            Critique
+        )
 
     # Review one finished trial; `verdict` is None when it never reached the benchmark.
     def review(self, trial: Trial, verdict: Verdict | None, diff: str) -> Critique:

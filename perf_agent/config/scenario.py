@@ -148,6 +148,8 @@ class LLMConfig(ModelSpec):
     """The single model shared by the Planner, Coder and Critic, plus an optional fallback."""
 
     fallback: ModelSpec | None = None
+    # Extra instructions written by the user, placed above every agent's system prompt.
+    directive: str = ""
 
 #Storage configuration for the optimization process, including the kind of storage to use (memory or neo4j) and the connection details for neo4j if applicable. If the kind is neo4j, the neo4j_uri must be provided.
 class StorageConfig(_Config):
