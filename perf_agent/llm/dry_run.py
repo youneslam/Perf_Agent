@@ -20,6 +20,9 @@ from perf_agent.agents.coder import CodeAnswer
 from perf_agent.llm.fake import ScriptedChatModel
 from perf_agent.models import Critique, Idea
 
+# Every idea of the dry-run model starts with this; such ideas are not real history.
+DRY_RUN_TITLE_PREFIX = "Dry-run idea"
+
 _SPEED = re.compile(r"//\s*SPEED=(\d+)")
 _JAVA_BLOCK = re.compile(r"```java\n(.*?)\n```", re.DOTALL)
 
@@ -47,7 +50,7 @@ class DryRunChatModel(ScriptedChatModel):
         if schema is Idea:
             self.ideas_given += 1
             return Idea(
-                title=f"Dry-run idea {self.ideas_given}",
+                title=f"{DRY_RUN_TITLE_PREFIX} {self.ideas_given}",
                 rationale="Dry run: doubles the stub's SPEED marker, no real optimization.",
                 expected_gain_pct=100,
                 risk="low",

@@ -35,6 +35,7 @@ from perf_agent.llm.dry_run import DryRunChatModel
 from perf_agent.llm.models import ModelRegistry, default_factory
 from perf_agent.models import RunSummary
 from perf_agent.storage.noop_repository import NoopRunRepository
+from perf_agent.storage.past_runs import load_past_ideas
 from perf_agent.versions.manager import VersionError, VersionManager
 
 logger = logging.getLogger(__name__)
@@ -201,8 +202,10 @@ def run(
     """Optimize the component: plan, code, build, test, benchmark, evaluate, repeat."""
     scenario = _load_runnable_scenario(scenario_path, max_trials)
     scenario = _apply_overrides(scenario_path, scenario, accept_threshold, warmup_ms, directive)
-    deps = _build_deps(scenario, dry_run)
     run_id = resume or _new_run_id()
+    deps = _build_deps(scenario, dry_run)
+    # Ideas of earlier runs, so the Planner does not propose them again (spec 07).
+    deps.past_ideas = load_past_ideas(scenario.workspace / "reports", exclude_run_id=run_id)
     checkpoints = scenario.workspace / ".perf_agent" / "checkpoints.sqlite"
     checkpoints.parent.mkdir(parents=True, exist_ok=True)
 
@@ -217,7 +220,8 @@ def run(
                 typer.echo(str(exc), err=True)
                 raise typer.Exit(EXIT_INVALID_SCENARIO) from exc
             inputs = None
-        typer.echo(f"run {run_id}" + (" (dry run)" if dry_run else ""))
+        past = f", {len(deps.past_ideas)} idea(s) known from earlier runs"
+        typer.echo(f"run {run_id}" + (" (dry run)" if dry_run else "") + past)
         progress = _Progress(scenario)
         try:
             with _ctrl_c_stops_after_trial(deps.cancel):

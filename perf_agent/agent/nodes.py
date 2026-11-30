@@ -19,6 +19,7 @@ from perf_agent.agents.critic import make_diff
 from perf_agent.agents.prompting import tail_lines
 from perf_agent.evaluation.evaluator import Verdict, cumulative_gain_pct, evaluate
 from perf_agent.models import (
+    PLANNER_FAILED_TITLE,
     BenchmarkResult,
     BudgetExhausted,
     Critique,
@@ -124,12 +125,13 @@ def plan(deps: Deps, state: LoopState) -> LoopState:
             require(state, "baseline", BenchmarkResult),
             trials(state),
             deps.scenario.objective,
+            deps.past_ideas,
         )
     except BudgetExhausted:
         return {**update, "stop_reason": StopReason.BUDGET_EXHAUSTED.value}
     except Exception as exc:  # noqa: BLE001 - recorded as an ERROR trial
         logger.warning("the Planner failed: %s", exc)
-        placeholder = Idea(title="(no idea: the Planner failed)", rationale=str(exc))
+        placeholder = Idea(title=PLANNER_FAILED_TITLE, rationale=str(exc))
         return {**update, "idea": dump(placeholder), "trial_error": f"planner failed: {exc}"}
     logger.info("trial %d: %s", update["trial_index"], idea.title)
     return {**update, "idea": dump(idea)}

@@ -66,6 +66,10 @@ class Idea(_Model):
     risk: Literal["low", "medium", "high"] = "medium"
 
 
+# Title of the placeholder idea recorded when the Planner fails (not a real idea).
+PLANNER_FAILED_TITLE = "(no idea: the Planner failed)"
+
+
 # The Critic's feedback on a trial and the direction for the next one.
 class Critique(_Model):
     explanation: str
@@ -96,6 +100,17 @@ class Trial(_Model):
     error: str | None
     started_at: datetime
     finished_at: datetime
+
+
+# One idea tried in earlier runs of the same workspace, merged over every time it was tried,
+# so the Planner does not propose it again.
+class PastIdea(_Model):
+    title: str
+    rationale: str
+    statuses: list[TrialStatus]  # one per time it was tried, oldest first
+    best_gain_pct: float | None
+    next_direction: str | None  # the Critic's latest suggestion after trying it
+    last_run_id: str
 
 
 # Why the optimization loop stopped.

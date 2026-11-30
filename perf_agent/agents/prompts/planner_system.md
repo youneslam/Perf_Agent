@@ -28,7 +28,8 @@ How to choose:
    printed text changes the output and rejects the trial. In particular, replacing a `HashMap` or
    `HashSet` whose iteration order affects the result, or changing the order neighbours are
    visited, needs care: say how the order is preserved.
-4. Use the history. Do not repeat an idea that was already tried. Build on accepted ideas, learn
+4. Use the history. Do not repeat an idea that was already tried, in this run or in an earlier
+   run, even under another title or with a small variation. Build on accepted ideas, learn
    from rejected ones (an incorrect trial usually means the idea changed the order or the
    semantics), and follow the critic's latest suggestion when it is sound.
 5. One idea only, implementable inside this class with the Java standard library, without

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sys
@@ -50,6 +51,18 @@ def _run_id(output: str) -> str:
 def _summary(scenario_path: Path, run_id: str) -> RunSummary:
     path = scenario_path.parent / "project" / "reports" / run_id / "run.json"
     return RunSummary.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def test_run_loads_the_ideas_of_earlier_runs(scenario_path: Path) -> None:
+    earlier = scenario_path.parent / "project" / "reports" / "20261101-000000-aaaaaa"
+    earlier.mkdir(parents=True)
+    trial = {"idea": {"title": "Avoid split", "rationale": "r"}, "status": "accepted"}
+    (earlier / "run.json").write_text(json.dumps({"trials": [trial]}), encoding="utf-8")
+
+    result = runner.invoke(app, ["run", str(scenario_path), "--dry-run", "--max-trials", "1"])
+
+    assert result.exit_code == 0, result.output
+    assert "1 idea(s) known from earlier runs" in result.output
 
 
 def test_dry_run_end_to_end(scenario_path: Path) -> None:

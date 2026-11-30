@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,7 @@ from perf_agent.models import (
     Critique,
     Idea,
     Measurement,
+    PastIdea,
     RunSummary,
     TestResult,
     Trial,
@@ -103,6 +104,7 @@ class FakePlanner:
     def __init__(self, errors: dict[int, BaseException] | None = None) -> None:
         self.calls = 0
         self.histories: list[list[Trial]] = []
+        self.past: list[list[PastIdea]] = []
         self._errors = errors or {}
 
     def propose(
@@ -111,9 +113,11 @@ class FakePlanner:
         baseline: BenchmarkResult,
         history: list[Trial],
         objective: Objective,
+        past_ideas: Sequence[PastIdea] = (),
     ) -> Idea:
         self.calls += 1
         self.histories.append(history)
+        self.past.append(list(past_ideas))
         if self.calls in self._errors:
             raise self._errors[self.calls]
         return Idea(title=f"idea {self.calls}", rationale="test")

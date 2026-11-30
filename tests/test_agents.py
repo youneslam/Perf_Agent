@@ -9,7 +9,7 @@ import pytest
 
 from perf_agent.agents.coder import LOG_TAIL_LINES, CodeAnswer, Coder, strip_code_fence
 from perf_agent.agents.critic import MAX_DIFF_LINES, Critic, make_diff
-from perf_agent.agents.planner import Planner
+from perf_agent.agents.planner import Planner, same_idea
 from perf_agent.agents.prompting import chat_prompt
 from perf_agent.config.scenario import LLMConfig, Objective
 from perf_agent.evaluation.evaluator import Verdict
@@ -23,6 +23,7 @@ from perf_agent.models import (
     Idea,
     LLMTruncated,
     Measurement,
+    PastIdea,
     Trial,
     TrialStatus,
 )
@@ -132,6 +133,74 @@ def test_planner_accepts_a_second_duplicate_with_a_warning(
     assert len(model.calls) == 2
     assert "repeated a past idea twice" in caplog.text
 
+
+def _past(title: str, *statuses: TrialStatus, **fields: Any) -> PastIdea:
+    values: dict[str, Any] = {
+        "title": title,
+        "rationale": "Avoid String.split in the hot loop",
+        "statuses": list(statuses) or [TrialStatus.ACCEPTED],
+        "best_gain_pct": 54.6,
+        "next_direction": "Replace the stream pipeline with loops",
+        "last_run_id": "20261127-100138-3bf781",
+    }
+    values.update(fields)
+    return PastIdea(**values)
+
+
+def test_planner_prompt_lists_the_ideas_of_earlier_runs() -> None:
+    model = ScriptedChatModel(script=[IDEA])
+    past = [
+        _past("Extract arc targets without splitting", TrialStatus.ACCEPTED, TrialStatus.ACCEPTED),
+        _past("Use nested loops", TrialStatus.REJECTED_NO_GAIN, best_gain_pct=None),
+    ]
+
+    Planner(_registry(model)).propose(SOURCE, BASELINE, [], OBJECTIVE, past)
+
+    prompt = _prompt_text(model)
+    assert "Ideas already tried in earlier runs" in prompt
+    assert '- "Extract arc targets without splitting" -> accepted x2, best gain +54.6 %' in prompt
+    assert '- "Use nested loops" -> rejected_no_gain\n' in prompt
+    assert "Rationale: Avoid String.split in the hot loop" in prompt
+    assert "Critic: Replace the stream pipeline with loops" in prompt
+
+
+def test_planner_first_run_says_there_is_no_earlier_idea() -> None:
+    model = ScriptedChatModel(script=[IDEA])
+
+    Planner(_registry(model)).propose(SOURCE, BASELINE, [], OBJECTIVE)
+
+    assert "None: this is the first run on this component." in _prompt_text(model)
+
+
+def test_planner_rejects_a_reworded_idea_of_an_earlier_run() -> None:
+    reworded = Idea(title="Extract arc targets without splitting the entire string", rationale="x")
+    model = ScriptedChatModel(script=[reworded, IDEA])
+    past = [_past("Extract arc targets without splitting the whole string")]
+
+    idea = Planner(_registry(model)).propose(SOURCE, BASELINE, [], OBJECTIVE, past)
+
+    assert idea == IDEA
+    assert len(model.calls) == 2
+    assert 'different from: "Extract arc targets without splitting the whole string"' in (
+        _prompt_text(model, 1)
+    )
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "same"),
+    [
+        ("Use ArrayDeque", "  use   arraydeque ", True),
+        (
+            "Extract arc targets without splitting the whole string",
+            "Extract arc targets without splitting entire strings",
+            True,
+        ),
+        ("Use a BitSet for visited nodes", "Use an int[] for visited nodes", False),
+        ("Replace nested streams with ordered loops", "Cache results per query", False),
+    ],
+)
+def test_same_idea(left: str, right: str, same: bool) -> None:
+    assert same_idea(left, right) is same
 
 
 # --- Coder ------------------------------------------------------------------------------------
@@ -271,6 +340,7 @@ def test_critic_truncates_a_long_diff() -> None:
                 "accept_threshold_pct",
                 "baseline_times",
                 "history",
+                "past_ideas",
                 "component_source",
                 "extra_instruction",
             },

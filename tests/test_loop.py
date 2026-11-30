@@ -30,6 +30,7 @@ from perf_agent.models import (
     Critique,
     Idea,
     LLMTruncated,
+    PastIdea,
     RunSummary,
     StopReason,
     TrialStatus,
@@ -80,6 +81,7 @@ class Loop:
         self.coder = FakeCoder([])
         self.project = FakeProject()
         self.client: FakeClient | None = None
+        self.past_ideas: list[PastIdea] = []
         self.versions_class: type[VersionManager] = VersionManager
 
     def deps(self, coder_script: list[str | BaseException], **overrides: dict[str, Any]) -> Deps:
@@ -95,6 +97,7 @@ class Loop:
             critic=self.critic,
             repo=self.repo,
             client=self.client,
+            past_ideas=self.past_ideas,
         )
 
     def run(
@@ -311,6 +314,22 @@ def test_planner_failure_is_recorded_without_calling_the_critic(loop: Loop) -> N
 
 
 # --- history, critic and invariants -----------------------------------------------------------
+
+
+def test_planner_gets_the_ideas_of_earlier_runs_on_every_trial(loop: Loop) -> None:
+    past = PastIdea(
+        title="Earlier idea",
+        rationale="tried before",
+        statuses=[TrialStatus.ACCEPTED],
+        best_gain_pct=20.0,
+        next_direction=None,
+        last_run_id="20261101-000000-aaaaaa",
+    )
+    loop.past_ideas = [past]
+
+    loop.run([source("SPEED=1"), source("SPEED=1")], limits={"max_trials": 2})
+
+    assert loop.planner.past == [[past], [past]]
 
 
 def test_planner_sees_the_history_and_critic_sees_the_diff(loop: Loop) -> None:
