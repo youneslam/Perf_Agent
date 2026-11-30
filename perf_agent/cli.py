@@ -16,6 +16,7 @@ from typing import Annotated, Any
 import typer
 from dotenv import find_dotenv, load_dotenv
 from langgraph.checkpoint.sqlite import SqliteSaver
+from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
@@ -28,7 +29,7 @@ from perf_agent.agents.coder import Coder
 from perf_agent.agents.critic import Critic
 from perf_agent.agents.planner import Planner
 from perf_agent.client.project import ClientProject
-from perf_agent.config.scenario import Scenario, ScenarioError, load_scenario
+from perf_agent.config.scenario import Objective, Scenario, ScenarioError, load_scenario
 from perf_agent.harness.setup import HarnessError, java_sources
 from perf_agent.llm.dry_run import DryRunChatModel
 from perf_agent.llm.models import ModelRegistry, default_factory
@@ -171,9 +172,35 @@ def run(
     resume: Annotated[
         str | None, typer.Option("--resume", metavar="RUN_ID", help="Continue a saved run.")
     ] = None,
+    accept_threshold: Annotated[
+        float | None,
+        typer.Option(
+            "--accept-threshold",
+            metavar="PCT",
+            help="Override objective.accept_threshold_pct (target_gain_pct is raised to it).",
+        ),
+    ] = None,
+    warmup_ms: Annotated[
+        int | None,
+        typer.Option(
+            "--warmup-ms",
+            min=0,
+            metavar="MS",
+            help="Override the --warmup-ms value of project.run_cmd.",
+        ),
+    ] = None,
+    directive: Annotated[
+        str | None,
+        typer.Option(
+            "--directive",
+            metavar="TEXT",
+            help="Override llm.directive: text placed above every agent's system prompt.",
+        ),
+    ] = None,
 ) -> None:
     """Optimize the component: plan, code, build, test, benchmark, evaluate, repeat."""
     scenario = _load_runnable_scenario(scenario_path, max_trials)
+    scenario = _apply_overrides(scenario_path, scenario, accept_threshold, warmup_ms, directive)
     deps = _build_deps(scenario, dry_run)
     run_id = resume or _new_run_id()
     checkpoints = scenario.workspace / ".perf_agent" / "checkpoints.sqlite"
@@ -239,6 +266,45 @@ def _load_runnable_scenario(path: Path, max_trials: int | None) -> Scenario:
     return scenario
 
 
+# Apply the `run` options that override the scenario; exit 2 if one cannot be applied.
+def _apply_overrides(
+    path: Path,
+    scenario: Scenario,
+    accept_threshold: float | None,
+    warmup_ms: int | None,
+    directive: str | None,
+) -> Scenario:
+    update: dict[str, Any] = {}
+    if accept_threshold is not None:
+        target = max(scenario.objective.target_gain_pct, accept_threshold)
+        try:
+            update["objective"] = Objective(
+                target_gain_pct=target, accept_threshold_pct=accept_threshold
+            )
+        except ValidationError as exc:
+            message = exc.errors()[0]["msg"].removeprefix("Value error, ")
+            typer.echo(f"invalid --accept-threshold {accept_threshold:g}: {message}", err=True)
+            raise typer.Exit(EXIT_INVALID_SCENARIO) from exc
+    if warmup_ms is not None:
+        run_cmd = list(scenario.project.run_cmd)
+        try:
+            position = run_cmd.index("--warmup-ms") + 1
+        except ValueError:
+            position = len(run_cmd)
+        if position >= len(run_cmd):
+            typer.echo(
+                f"invalid scenario {path}:\n  - --warmup-ms given, but project.run_cmd "
+                "has no '--warmup-ms <value>' to replace",
+                err=True,
+            )
+            raise typer.Exit(EXIT_INVALID_SCENARIO)
+        run_cmd[position] = str(warmup_ms)
+        update["project"] = scenario.project.model_copy(update={"run_cmd": run_cmd})
+    if directive is not None:
+        update["llm"] = scenario.llm.model_copy(update={"directive": directive})
+    return scenario.model_copy(update=update) if update else scenario
+
+
 # The composition root: build every collaborator of the loop (the only place that does).
 def _build_deps(scenario: Scenario, dry_run: bool) -> Deps:
     factory = (lambda _spec: DryRunChatModel()) if dry_run else default_factory
@@ -248,9 +314,9 @@ def _build_deps(scenario: Scenario, dry_run: bool) -> Deps:
         versions=VersionManager(scenario.workspace, scenario.version_prefix),
         project=JavaAdapter(scenario),
         registry=registry,
-        planner=Planner(registry),
-        coder=Coder(registry),
-        critic=Critic(registry),
+        planner=Planner(registry, scenario.llm.directive),
+        coder=Coder(registry, scenario.llm.directive),
+        critic=Critic(registry, scenario.llm.directive),
         repo=NoopRunRepository(),
         client=_client_project(scenario),
     )

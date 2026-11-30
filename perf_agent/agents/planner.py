@@ -15,9 +15,11 @@ logger = logging.getLogger(__name__)
 
 # Asks the LLM for one idea, given the code, current timings, past trials and the objective.
 class Planner:
-    def __init__(self, registry: ModelRegistryPort) -> None:
+    def __init__(self, registry: ModelRegistryPort, directive: str = "") -> None:
         self._registry = registry
-        self._chain = chat_prompt("planner_system", "planner_task") | registry.structured(Idea)
+        self._chain = chat_prompt(
+            "planner_system", "planner_task", directive
+        ) | registry.structured(Idea)
 
     # Return a new idea; if it repeats a past trial's title, ask once more for something else.
     def propose(

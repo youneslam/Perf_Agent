@@ -11,7 +11,8 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from perf_agent.cli import EXIT_INVALID_SCENARIO, EXIT_RUN_FAILED, app
+from perf_agent.cli import EXIT_INVALID_SCENARIO, EXIT_RUN_FAILED, _apply_overrides, app
+from perf_agent.config.scenario import Scenario, load_scenario
 from perf_agent.models import RunSummary, StopReason
 from tests.conftest import STUBS_DIR
 
@@ -140,3 +141,88 @@ def test_graph_prints_mermaid() -> None:
     assert result.exit_code == 0
     assert "graph TD;" in result.output
     assert "build_test -.-> fix;" in result.output
+
+
+# --- Overrides from the command line (used by the scenarios UI) --------------------------------
+
+
+def _scenario(scenario_path: Path, run_cmd: list[str] | None = None) -> Scenario:
+    if run_cmd is not None:
+        _edit(scenario_path, "project", run_cmd=run_cmd)
+    return load_scenario(scenario_path)
+
+
+def test_no_override_keeps_the_scenario(scenario_path: Path) -> None:
+    scenario = _scenario(scenario_path)
+    assert _apply_overrides(scenario_path, scenario, None, None, None) is scenario
+
+
+def test_accept_threshold_override_raises_the_target_if_needed(scenario_path: Path) -> None:
+    scenario = _scenario(scenario_path)
+    target = scenario.objective.target_gain_pct
+
+    lower = _apply_overrides(scenario_path, scenario, target / 2, None, None)
+    higher = _apply_overrides(scenario_path, scenario, target * 2, None, None)
+
+    assert lower.objective.accept_threshold_pct == target / 2
+    assert lower.objective.target_gain_pct == target
+    assert higher.objective.accept_threshold_pct == target * 2
+    assert higher.objective.target_gain_pct == target * 2
+
+
+def test_warmup_override_replaces_the_run_cmd_value(scenario_path: Path) -> None:
+    cmd = ["java", "perf.BenchMain", "{graph}", "{query}", "--warmup-ms", "1000"]
+    scenario = _scenario(scenario_path, cmd)
+
+    updated = _apply_overrides(scenario_path, scenario, None, 250, None)
+
+    assert updated.project.run_cmd == [*cmd[:-1], "250"]
+    assert scenario.project.run_cmd == cmd
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [["run.py", "{graph}", "{query}"], ["run.py", "{graph}", "{query}", "--warmup-ms"]],
+    ids=["missing", "no-value"],
+)
+def test_warmup_override_without_a_warmup_option_exits_2(
+    scenario_path: Path, cmd: list[str]
+) -> None:
+    _edit(scenario_path, "project", run_cmd=cmd)
+
+    result = runner.invoke(app, ["run", str(scenario_path), "--dry-run", "--warmup-ms", "5"])
+
+    assert result.exit_code == EXIT_INVALID_SCENARIO
+    assert "--warmup-ms" in result.output
+
+
+def test_directive_override(scenario_path: Path) -> None:
+    scenario = _scenario(scenario_path)
+    updated = _apply_overrides(scenario_path, scenario, None, None, "Prefer arrays.")
+    assert updated.llm.directive == "Prefer arrays."
+
+
+def test_directive_from_the_scenario_file(scenario_path: Path) -> None:
+    _edit(scenario_path, "llm", directive="Prefer arrays.")
+    assert load_scenario(scenario_path).llm.directive == "Prefer arrays."
+
+
+def test_run_with_overrides_end_to_end(scenario_path: Path) -> None:
+    result = runner.invoke(
+        app,
+        [
+            "run",
+            str(scenario_path),
+            "--dry-run",
+            "--accept-threshold",
+            "1",
+            "--directive",
+            "Be careful.",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+
+
+def test_non_positive_accept_threshold_is_rejected(scenario_path: Path) -> None:
+    result = runner.invoke(app, ["run", str(scenario_path), "--dry-run", "--accept-threshold", "0"])
+    assert result.exit_code == 2

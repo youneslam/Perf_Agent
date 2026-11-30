@@ -133,6 +133,7 @@ def test_planner_accepts_a_second_duplicate_with_a_warning(
     assert "repeated a past idea twice" in caplog.text
 
 
+
 # --- Coder ------------------------------------------------------------------------------------
 
 
@@ -328,3 +329,38 @@ def test_budget_exhausted_propagates_before_any_call(call: Any) -> None:
     with pytest.raises(BudgetExhausted):
         call(_registry(model, budget_usd=0))
     assert model.calls == []
+
+
+# --- User directive ---------------------------------------------------------------------------
+
+
+def test_directive_is_placed_above_the_system_prompt() -> None:
+    messages = chat_prompt("planner_system", "planner_task", "  Keep Java 8 syntax.  ").messages
+    system = str(messages[0].content)
+    assert system.startswith("Keep Java 8 syntax.\n\n")
+    assert system.endswith(str(chat_prompt("planner_system", "planner_task").messages[0].content))
+
+
+def test_blank_directive_leaves_the_system_prompt_unchanged() -> None:
+    plain = chat_prompt("coder_system", "coder_fix").messages[0].content
+    assert chat_prompt("coder_system", "coder_fix", " \n ").messages[0].content == plain
+
+
+CODE = CodeAnswer(java_source=SOURCE, summary="s")
+CRITIQUE = Critique(explanation="e", next_direction="n")
+
+
+@pytest.mark.parametrize(
+    ("answer", "call"),
+    [
+        (IDEA, lambda r: Planner(r, "USER DIRECTIVE").propose(SOURCE, BASELINE, [], OBJECTIVE)),
+        (CODE, lambda r: Coder(r, "USER DIRECTIVE").implement(SOURCE, IDEA, CLASS_NAME)),
+        (CODE, lambda r: Coder(r, "USER DIRECTIVE").fix(SOURCE, "error", IDEA, CLASS_NAME)),
+        (CRITIQUE, lambda r: Critic(r, "USER DIRECTIVE").review(_trial(1, IDEA.title), None, "")),
+    ],
+    ids=["planner", "coder-implement", "coder-fix", "critic"],
+)
+def test_every_agent_sends_the_directive_first(answer: Any, call: Any) -> None:
+    model = ScriptedChatModel(script=[answer])
+    call(_registry(model))
+    assert str(model.calls[0][0].content).startswith("USER DIRECTIVE\n\n")
